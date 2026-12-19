@@ -420,6 +420,102 @@ class TestPatchApply(unittest.TestCase):
         pto.apply(strip=0, root=treeroot)
         self.assertFalse(os.path.exists(os.path.join(treeroot, 'deleted')))
 
+    def test_fuzzy_patch_offset(self):
+        # Issue #19: the header is one line too late. D must not be replaced.
+        pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n"
+                                  b"@@ -2,7 +2,7 @@\n A\n B\n C\n-Y\n+Z\n D\n E\n F\n")
+        for prefix in (b"", b"0\r\n1\r\n", b"0\r\n"):
+            with self.subTest(prefix=prefix):
+                source = prefix + b"A\r\nB\r\nC\r\nY\r\nD\r\nE\r\nF\r\nX\r\n"
+                with open("example.txt", "wb") as fp:
+                    fp.write(source)
+                self.assertTrue(pto.apply(fuzz=True))
+                with open("example.txt", "rb") as fp:
+                    self.assertEqual(fp.read(), source.replace(b"Y", b"Z"))
+                self.assertEqual(pto.items[0].hunks[0].startsrc, 2)
+
+    def test_fuzzy_patch_unmatched_deletion(self):
+        pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n"
+                                  b"@@ -2,3 +2,3 @@\n A\n-Y\n+Z\n B\n")
+        for source in (b"X\nA\nD\nB\n", b"A\nY\nB\nA\nY\nB\n"):
+            with self.subTest(source=source):
+                with open("example.txt", "wb") as fp:
+                    fp.write(source)
+                self.assertFalse(pto.apply(fuzz=True))
+                with open("example.txt", "rb") as fp:
+                    self.assertEqual(fp.read(), source)
+
+    def test_fuzzy_patch_context_and_offset(self):
+        pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n"
+                                  b"@@ -1,3 +1,3 @@\n A\n-B\n+b\n C\n"
+                                  b"@@ -4,3 +4,3 @@\n D\n-E\n+e\n F\n")
+        with open("example.txt", "wb") as fp:
+            fp.write(b"X\nB\nC\ngap\nD\nE\nF\n")
+        self.assertTrue(pto.apply(fuzz=True))
+        with open("example.txt", "rb") as fp:
+            self.assertEqual(fp.read(), b"X\nb\nC\ngap\nD\ne\nF\n")
+
+    def test_fuzzy_patch_already_applied(self):
+        patch = b"--- example.txt\n+++ example.txt\n@@ -1,3 +1,3 @@\n A\n-Y\n+Z\n B\n"
+        pto = patch_ng.fromstring(patch)
+        with open("example.txt", "wb") as fp:
+            fp.write(b"A\nY\nB\nA\nY\nB\n")
+        self.assertTrue(pto.apply(fuzz=True))
+        self.assertTrue(pto.apply(fuzz=True))
+        with open("example.txt", "rb") as fp:
+            self.assertEqual(fp.read(), b"A\nZ\nB\nA\nY\nB\n")
+
+        pto = patch_ng.fromstring(patch + b"@@ -7 +7 @@\n-C\n+D\n")
+        with open("example.txt", "ab") as fp:
+            fp.write(b"C\n")
+        self.assertFalse(pto.apply(fuzz=True))
+        with open("example.txt", "rb") as fp:
+            self.assertEqual(fp.read(), b"A\nZ\nB\nA\nY\nB\nC\n")
+
+    def test_fuzzy_patch_deletion(self):
+        pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n@@ -1,2 +1 @@\n A\n-Y\n")
+        with open("example.txt", "wb") as fp:
+            fp.write(b"A\nY\nB\n")
+        self.assertTrue(pto.apply(fuzz=True))
+        with open("example.txt", "rb") as fp:
+            self.assertEqual(fp.read(), b"A\nB\n")
+
+    def test_fuzzy_patch_invalid_source(self):
+        cases = [(b"@@ -2 +1,0 @@\n-Y\n", b"A\nD\nB\n"),
+                 (b"@@ -1,2 +1,2 @@\n A\n-Y\n\\ No newline at end of file\n+Z\n", b"X\nA\nY\nD\n")]
+        for hunk, source in cases:
+            with self.subTest(hunk=hunk):
+                pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n" + hunk)
+                with open("example.txt", "wb") as fp:
+                    fp.write(source)
+                self.assertFalse(pto.apply(fuzz=True))
+                with open("example.txt", "rb") as fp:
+                    self.assertEqual(fp.read(), source)
+
+    def test_fuzzy_patch_offset_replay(self):
+        cases = [(b"@@ -3,3 +3,3 @@\n A\n-Y\n+Z\n Y\n", b"X\nA\nY\nY\nB\n", b"X\nA\nZ\nY\nB\n"),
+                 (b"@@ -1,2 +1,3 @@\n A\n+Y\n B\n", b"X\nA\nB\n", b"X\nA\nY\nB\n")]
+        for hunk, source, expected in cases:
+            with self.subTest(hunk=hunk):
+                pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n" + hunk)
+                with open("example.txt", "wb") as fp:
+                    fp.write(source)
+                self.assertTrue(pto.apply(fuzz=True))
+                with open("example.txt", "rb") as fp:
+                    self.assertEqual(fp.read(), expected)
+                pto.apply(fuzz=True)
+                with open("example.txt", "rb") as fp:
+                    self.assertEqual(fp.read(), expected)
+
+    def test_fuzzy_patch_no_source_newline(self):
+        pto = patch_ng.fromstring(b"--- example.txt\n+++ example.txt\n"
+                                  b"@@ -1,2 +1,2 @@\n A\n-Y\n\\ No newline at end of file\n+Z\n")
+        with open("example.txt", "wb") as fp:
+            fp.write(b"A\nY")
+        self.assertTrue(pto.apply(fuzz=True))
+        with open("example.txt", "rb") as fp:
+            self.assertEqual(fp.read(), b"A\nZ\n")
+
     def test_fuzzy_patch_both(self):
         treeroot = join(self.tmpdir, 'rootparent')
         shutil.copytree(join(TESTS, '10fuzzy'), treeroot)

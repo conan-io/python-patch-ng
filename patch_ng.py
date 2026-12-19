@@ -1044,12 +1044,77 @@ class PatchSet(object):
 
 
 
+  def _locate_fuzzy_hunks(self, filename, hunks):
+    """Allow changed context, but never discard unrelated source lines."""
+    lines = []
+    with open(filename, 'rb') as fp:
+      for line in fp:
+        lines.append(line.rstrip(b"\r\n"))
+      no_newline = bool(lines) and not line.endswith((b"\r", b"\n"))
+
+    def matches(block, pos):
+      while pos <= len(lines) - len(block):
+        try:
+          pos = lines.index(block[0], pos)
+        except ValueError:
+          break
+        if lines[pos:pos + len(block)] == block:
+          yield pos
+        pos += 1
+
+    located = []
+    first = 0
+    for hunk in hunks:
+      original = [line for line in hunk.text if line[0] in b" -"]
+      expected = [line[1:].rstrip(b"\r\n") for line in original]
+      start = max(0, hunk.startsrc - 1)
+      size = len(expected)
+      if start < first or lines[start:start + size] != expected:
+        result = [line for line in hunk.text if line[0] in b" +"]
+        target = [line[1:].rstrip(b"\r\n") for line in result]
+        if not size or not target:
+          return None
+        positions = matches(expected, first)
+        pos = next(positions, None)
+        if next(positions, None) is not None:
+          return None
+        # A previous application may itself have been offset. Do not
+        # relocate an applied change or fall back to its original header.
+        # A deletion can naturally contain its target in the source.
+        if any(pos is None or at < pos or at + len(target) > pos + size
+               for at in matches(target, first)):
+          return None
+        if pos is not None:
+          hunk = copy.copy(hunk)
+          start = pos
+          hunk.startsrc = start + 1
+        elif start < first or start + size > len(lines) or any(
+            line.startswith(b"-") and lines[start + i] != expected[i]
+            for i, line in enumerate(original)):
+          return None
+        elif len(target) > size and all(
+            start + i < len(lines) and lines[start + i] == target[i]
+            for i, line in enumerate(result) if line.startswith(b"+")):
+          return None
+
+      # A no-newline marker describes the preceding line. It must not
+      # consume another source line in patch_stream.
+      if any(line.startswith(b"\\") for line in hunk.text):
+        if not no_newline or start + size != len(lines):
+          return None
+        hunk = copy.copy(hunk)
+        hunk.text = [line for line in hunk.text if not line.startswith(b"\\")]
+      located.append(hunk)
+      first = start + size
+    return located
+
   def apply(self, strip=0, root=None, fuzz=False):
     """ Apply parsed patch, optionally stripping leading components
         from file paths. `root` parameter specifies working dir.
         :param strip: Strip patch path
         :param root: Folder to apply the patch
-        :param fuzz: Accept fuzzy patches
+        :param fuzz: Allow changed context and relocate uniquely matching hunks.
+                     Lines removed by the patch must match the source.
         return True on success
     """
     items = []
@@ -1117,6 +1182,18 @@ class PatchSet(object):
 
       # [ ] check absolute paths security here
       debug("processing %d/%d:\t %s" % (i+1, total, filenamen))
+
+      if fuzz:
+        p = copy.copy(p)
+        hunks = self._locate_fuzzy_hunks(filenameo, p.hunks)
+        if hunks is None:
+          if all(h.linestgt for h in p.hunks) and self._match_file_hunks(filenameo, p.hunks):
+            warning("already patched  %s" % filenameo)
+          else:
+            error("cannot locate hunks in %s" % filenameo)
+            errors += 1
+          continue
+        p.hunks = hunks
 
       # validate before patching
       f2fp = open(filenameo, 'rb')
